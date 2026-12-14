@@ -1,8 +1,9 @@
 import { PDFDocument, PDFName, PDFArray } from '@cantoo/pdf-lib';
-import { ConversionResult } from '../types';
+import type { ConversionResult } from '../types';
 
 export interface ConvertOptions {
   diffColor: [number, number, number];
+  images?: { paths: string[][]; brightness: number };
   password?: string;
   onProgress?: (current: number, total: number) => void;
 }
@@ -42,6 +43,12 @@ export async function convertPdfToDarkMode(
   });
   const extGStateRef = context.register(extGStateDict);
   const gsDarkName = PDFName.of('GS_Dark');
+
+  const { images } = options;
+  const brightness = Math.max(0, Math.min(1, images?.brightness ?? 1));
+  const dimRef = brightness < 1
+    ? context.register(context.obj({ Type: 'ExtGState', BM: 'Multiply' }))
+    : undefined;
 
   const pages = pdfDoc.getPages();
   const totalPages = pages.length;
@@ -102,7 +109,18 @@ export async function convertPdfToDarkMode(
 
     // 5. 生成顶层差值遮罩流 (利用差值混合模式反转颜色)
     // 首部闭合 Q 还原隔离的原文档状态，随后应用 /GS_Dark 进行无损差值混色
-    const darkOps = `\nQ\nq\n/GS_Dark gs\n${rStr} ${gStr} ${bStr} rg\n${xStr} ${yStr} ${wStr} ${hStr} re\nf\nQ\n`;
+    const bounds = `${xStr} ${yStr} ${wStr} ${hStr} re`;
+    const paths = images?.paths[i] ?? [];
+    // Intersect the complements separately: a single even-odd clip would
+    // invert the intersection of overlapping images a second time.
+    const clip = paths.map(path => `${bounds} ${path} W* n\n`).join('');
+    let darkOps = `\nQ\nq\n${clip}/GS_Dark gs\n${rStr} ${gStr} ${bStr} rg\n${bounds}\nf\nQ\n`;
+    if (dimRef && paths.length) {
+      const name = PDFName.of('GS_ImageDim');
+      page.node.setExtGState(name, dimRef);
+      const gray = brightness.toFixed(4);
+      darkOps += `q\n${name} gs\n${gray} ${gray} ${gray} rg\n${paths.join('\n')}\nf\nQ\n`;
+    }
     const darkStream = context.flateStream(darkOps);
     const darkRef = context.register(darkStream);
 
