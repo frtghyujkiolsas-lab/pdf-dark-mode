@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Header } from './components/Header';
 import { FileUploader } from './components/FileUploader';
 import { ColorSelector } from './components/ColorSelector';
@@ -8,6 +8,8 @@ import { COLOR_PRESETS } from './constants/presets';
 import { ColorPreset, PdfFileInfo, ConversionResult } from './types';
 import { convertPdfToDarkMode } from './services/pdfDarkConverter';
 import { PDFDocument, StandardFonts, rgb } from '@cantoo/pdf-lib';
+import { collectImagePaths } from './services/imageRegions';
+import { loadPdfJsDocument } from './services/pdfRenderer';
 import { Sparkles } from 'lucide-react';
 import { Language, translations } from './i18n/translations';
 
@@ -31,36 +33,11 @@ export const App: React.FC = () => {
   const [isCustom, setIsCustom] = useState(false);
 
   const [isProcessing, setIsProcessing] = useState(false);
-  const [progress, setProgress] = useState<{ current: number; total: number } | null>(null);
   const [result, setResult] = useState<ConversionResult | null>(null);
 
-  const debounceTimerRef = useRef<number | null>(null);
-
-  // 执行矢量暗色转换
-  const runConversion = useCallback(
-    async (fileInfo: PdfFileInfo, diffColor: [number, number, number]) => {
-      setIsProcessing(true);
-      setProgress({ current: 0, total: fileInfo.pageCount });
-
-      try {
-        const conversion = await convertPdfToDarkMode(fileInfo.pdfBytes, {
-          diffColor,
-          onProgress: (current, total) => {
-            setProgress({ current, total });
-          },
-        });
-        setResult(conversion);
-      } catch (err: unknown) {
-        console.error('转换失败:', err);
-        const errMsg = err instanceof Error ? err.message : String(err);
-        alert(`${t.convertError}${errMsg}\n\n${t.passwordHint}`);
-      } finally {
-        setIsProcessing(false);
-        setProgress(null);
-      }
-    },
-    [t.convertError, t.passwordHint]
-  );
+  const [preserveImages, setPreserveImages] = useState(false);
+  const [brightness, setBrightness] = useState(80);
+  const imageCache = useRef(new WeakMap<Uint8Array, Promise<string[][]>>());
 
   // 文件选取处理
   const handleFileSelect = async (file: File) => {
@@ -86,8 +63,6 @@ export const App: React.FC = () => {
       };
 
       setCurrentFile(fileInfo);
-      const activeColor = isCustom ? customColor : selectedPreset.diffColor;
-      await runConversion(fileInfo, activeColor);
     } catch (err: unknown) {
       console.error('无法读取 PDF 文件', err);
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -95,27 +70,47 @@ export const App: React.FC = () => {
     }
   };
 
-  // 颜色偏好变化自动重新触发转换
+  // Share one debounced conversion between preview and export.
   useEffect(() => {
     if (!currentFile) return;
-
-    const activeColor = isCustom ? customColor : selectedPreset.diffColor;
-
-    if (debounceTimerRef.current) {
-      window.clearTimeout(debounceTimerRef.current);
-    }
-
-    // 防抖 150ms 避免拖动 slider 瞬间连续高频重算
-    debounceTimerRef.current = window.setTimeout(() => {
-      runConversion(currentFile, activeColor);
-    }, 150);
-
-    return () => {
-      if (debounceTimerRef.current) {
-        window.clearTimeout(debounceTimerRef.current);
+    let cancelled = false;
+    setResult(null);
+    setIsProcessing(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const { pdfBytes } = currentFile;
+        let paths: string[][] | undefined;
+        if (preserveImages) {
+          let pending = imageCache.current.get(pdfBytes);
+          if (!pending) {
+            pending = loadPdfJsDocument(pdfBytes).then(collectImagePaths);
+            imageCache.current.set(pdfBytes, pending);
+            pending.catch(() => imageCache.current.delete(pdfBytes));
+          }
+          paths = await pending;
+        }
+        if (cancelled) return;
+        const conversion = await convertPdfToDarkMode(pdfBytes, {
+          diffColor: isCustom ? customColor : selectedPreset.diffColor,
+          images: paths ? { paths, brightness: brightness / 100 } : undefined,
+        });
+        if (!cancelled) setResult(conversion);
+      } catch (error) {
+        if (!cancelled) {
+          const message = error instanceof Error ? error.message : String(error);
+          alert(`${t.convertError}${message}\n\n${t.passwordHint}`);
+        }
+      } finally {
+        if (!cancelled) {
+          setIsProcessing(false);
+        }
       }
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [currentFile, selectedPreset, customColor, isCustom, runConversion]);
+  }, [currentFile, selectedPreset, customColor, isCustom, preserveImages, brightness, t.convertError, t.passwordHint]);
 
   // 下载导出
   const handleDownload = () => {
@@ -325,8 +320,6 @@ export const App: React.FC = () => {
       };
 
       setCurrentFile(fileInfo);
-      const activeColor = isCustom ? customColor : selectedPreset.diffColor;
-      await runConversion(fileInfo, activeColor);
     } catch (e) {
       console.error('加载示例失败', e);
     }
@@ -376,6 +369,32 @@ export const App: React.FC = () => {
             disabled={isProcessing}
             lang={lang}
           />
+        )}
+
+        {currentFile && (
+          <fieldset className="rounded-xl border border-zinc-800 bg-zinc-900 p-5 text-sm space-y-3">
+            <label className="flex items-center gap-2">
+              <input type="checkbox" className="accent-sky-400" checked={preserveImages}
+                onChange={e => setPreserveImages(e.target.checked)} />
+              {lang === 'zh' ? '图片不反色' : 'Preserve image colors'}
+            </label>
+            {preserveImages && (
+              <>
+                <label className="flex items-center gap-3">
+                  {lang === 'zh' ? '图片亮度' : 'Image brightness'}
+                  <input type="range" min="20" max="100" step="5" value={brightness}
+                    className="min-w-0 flex-1 accent-sky-400"
+                    onChange={e => setBrightness(Number(e.target.value))} />
+                  <output className="w-12 text-right tabular-nums">{brightness}%</output>
+                </label>
+                <p className="text-xs text-zinc-400">
+                  {lang === 'zh'
+                    ? '适合带截图的文档。扫描页、透明图片或叠在图片上的文字也会保留原色。'
+                    : 'Best for screenshots. Scans, transparent areas and text over images may also keep their colors.'}
+                </p>
+              </>
+            )}
+          </fieldset>
         )}
 
         {/* 导出操作条 */}
